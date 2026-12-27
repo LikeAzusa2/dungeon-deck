@@ -46,7 +46,6 @@ const DEFAULT_BRIGHTNESS: u8 = 100;
 
 struct Button {
     config: ButtonConfig,
-    playing: bool,
     image: Option<DynamicImage>,
     playlist_contents: Option<Vec<PathBuf>>,
 }
@@ -64,7 +63,6 @@ impl Default for Button {
                 payload: None,
                 playlist: None,
             },
-            playing: false,
             image: None,
             playlist_contents: None,
         }
@@ -273,7 +271,8 @@ fn main() -> Result<()> {
     let play_img = image::load_from_memory(PLAY_IMG)?;
     let stop_img = image::load_from_memory(STOP_IMG)?;
     let buttons = config.buttons.list(config.device);
-    let mut button_state = build_state(buttons, width, height, font)?;
+    let button_state = build_state(buttons, width, height, font)?;
+    let mut playing = None;
     let brightness = config.brightness.unwrap_or(DEFAULT_BRIGHTNESS);
     deck.set_brightness(brightness)?;
     display_buttons(&button_state, &mut deck, &play_img, config.playicon)?;
@@ -288,7 +287,8 @@ fn main() -> Result<()> {
         match result {
             Ok(pressed) => handle_press(
                 &sink,
-                &mut button_state,
+                &button_state,
+                &mut playing,
                 &pressed,
                 &broker_client,
                 &play_img,
@@ -353,7 +353,6 @@ fn build_state(
 
                 Button {
                     config: conf,
-                    playing: false,
                     image,
                     playlist_contents,
                 }
@@ -403,10 +402,21 @@ fn pressed_idx(states: &[u8]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+fn next_playing(playing: Option<usize>, idx: usize, button: &Button) -> Option<usize> {
+    if playing == Some(idx) {
+        None
+    } else if button.playlist_contents.is_some() || button.config.sound.is_some() {
+        Some(idx)
+    } else {
+        playing
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_press(
     player: &Player,
-    buttons: &mut HashMap<usize, Button>,
+    buttons: &HashMap<usize, Button>,
+    playing: &mut Option<usize>,
     pressed: &[u8],
     mqtt: &Option<Client>,
     play_img: &DynamicImage,
@@ -416,39 +426,44 @@ fn handle_press(
 ) -> Result<()> {
     if let Some(idx) = pressed_idx(pressed) {
         debug!("Button {} pressed", idx);
-        let button = buttons.get_mut(&idx).unwrap();
-        if button.playing {
-            player.stop();
-            button.playing = false;
-            if let Some(img) = &button.image {
-                if show_play_icon {
-                    write_overlayed(idx, img, play_img, deck)?;
+        let button = &buttons[&idx];
+        let next = next_playing(*playing, idx, button);
+        if next != *playing {
+            if next.is_none() {
+                player.stop();
+            } else if let Some(playlist) = &button.playlist_contents {
+                let files: Result<Vec<_>> = playlist.iter().map(decode_file).collect();
+                let all = source::from_iter(files?);
+                player.stop();
+                if button.config.repeat {
+                    player.append(all.repeat_infinite());
                 } else {
-                    write_image(&idx, deck, img.clone())?;
+                    player.append(all);
                 }
-            } else {
-                write_image(&idx, deck, play_img.clone())?;
+            } else if let Some(path) = &button.config.sound {
+                let source = decode_file(path)?;
+                debug!("Playing audio file {:?}", path);
+                player.stop();
+                if button.config.repeat {
+                    player.append(source.repeat_infinite());
+                } else {
+                    player.append(source);
+                }
             }
-        } else if let Some(playlist) = &button.playlist_contents {
-            let files: Result<Vec<_>> = playlist.iter().map(decode_file).collect();
-            let all = source::from_iter(files?);
-            player.stop();
-            if button.config.repeat {
-                player.append(all.repeat_infinite());
-            } else {
-                player.append(all);
+
+            // Only switch the displayed state after decoding succeeds.
+            if let Some(previous) = std::mem::replace(playing, next) {
+                display_button(
+                    &buttons[&previous],
+                    previous,
+                    play_img,
+                    show_play_icon,
+                    deck,
+                )?;
             }
-            set_playing(button, idx, stop_img, deck)?;
-        } else if let Some(path) = &button.config.sound {
-            let source = decode_file(path)?;
-            debug!("Playing audio file {:?}", path);
-            player.stop();
-            if button.config.repeat {
-                player.append(source.repeat_infinite());
-            } else {
-                player.append(source);
+            if next.is_some() {
+                display_button(button, idx, stop_img, true, deck)?;
             }
-            set_playing(button, idx, stop_img, deck)?;
         }
 
         if let (Some(mqtt), Some(topic), Some(payload)) =
@@ -472,23 +487,52 @@ fn handle_press(
     Ok(())
 }
 
-fn set_playing(
-    button: &mut Button,
+fn display_button(
+    button: &Button,
     idx: usize,
-    stop_img: &DynamicImage,
+    icon: &DynamicImage,
+    show_overlay: bool,
     deck: &mut StreamDeck,
 ) -> Result<()> {
-    button.playing = true;
-    if let Some(img) = &button.image {
-        write_overlayed(idx, img, stop_img, deck)?;
-    } else {
-        write_image(&idx, deck, stop_img.clone())?;
+    match &button.image {
+        Some(img) if show_overlay => write_overlayed(idx, img, icon, deck),
+        Some(img) => write_image(&idx, deck, img.clone()),
+        None => write_image(&idx, deck, icon.clone()),
     }
-    Ok(())
 }
 
 fn decode_file(path: &PathBuf) -> Result<Decoder<BufReader<File>>> {
     let file = BufReader::new(File::open(path)?);
     let source = Decoder::new(file)?;
     Ok(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_between_sound_and_playlist_reactivates_the_previous_button() {
+        let mut sound = Button::default();
+        sound.config.sound = Some("sound.wav".into());
+        let mut playlist = Button::default();
+        playlist.playlist_contents = Some(vec!["track.wav".into()]);
+
+        let playing = next_playing(None, 0, &sound);
+        assert_eq!(playing, Some(0));
+        let playing = next_playing(playing, 1, &playlist);
+        assert_eq!(playing, Some(1));
+        let playing = next_playing(playing, 0, &sound);
+        assert_eq!(playing, Some(0));
+        assert_eq!(next_playing(playing, 0, &sound), None);
+    }
+
+    #[test]
+    fn non_audio_buttons_leave_playback_alone() {
+        let mut button = Button::default();
+        button.config.topic = Some("lights".into());
+        button.config.payload = Some("on".into());
+        assert_eq!(next_playing(Some(0), 1, &button), Some(0));
+        assert_eq!(next_playing(None, 1, &button), None);
+    }
 }
